@@ -1,0 +1,11 @@
+Icons: GNOME Project / Adwaita icon theme (existing project attribution).
+Source: https://gitlab.gnome.org/GNOME/adwaita-icon-theme
+Licensing: GNU LGPL v3 or CC BY-SA 3.0 (see ADWAITA_LICENSE_AND_CREDITS.txt).
+Used source files:
+presentation: mimetypes/x-office-document-symbolic.svg
+monitor: devices/video-display-symbolic.svg
+ndi: status/network-transmit-receive-symbolic.svg
+performance: status/power-profile-performance-symbolic.svg
+color: legacy/preferences-color-symbolic.svg
+other: categories/preferences-other-symbolic.svg
+settings: categories/applications-system-symbolic.svg
