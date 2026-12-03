@@ -1,9 +1,10 @@
-"""PDF Presenter NDI - Windows presentation controller v0.6.9."""
+"""PDF Presenter NDI - Windows presentation controller v0.6.11."""
 import ctypes
 import datetime as dt
 import importlib
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -14,7 +15,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 
-APP_TITLE = 'PDF Presenter / NDI v0.6.9'
+APP_TITLE = 'PDF Presenter / NDI v0.6.11'
 BASE_PATH = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
 BG = '#171920'
 PANEL = '#22252f'
@@ -511,6 +512,7 @@ class RoundedButton(tk.Canvas):
         self._text, self._command = text, command
         self._hover = self._pressed = False
         self._active = False
+        self._enabled = True
         self.configure(width=button_width or max(142, len(text)*9+52), height=button_height)
         self.bind('<Configure>', lambda e: self._paint())
         self.bind('<Enter>', lambda e: self._state(True, self._pressed))
@@ -525,6 +527,8 @@ class RoundedButton(tk.Canvas):
     def _release(self, e):
         active=self._pressed
         self._state(self._hover,False)
+        if not self._enabled:
+            return
         if active and 0 <= e.x < self.winfo_width() and 0 <= e.y < self.winfo_height():
             if self._command: self._command()
 
@@ -533,10 +537,13 @@ class RoundedButton(tk.Canvas):
         w,h=self.winfo_width(),self.winfo_height()
         if w<10 or h<10:return
         # 4 px corner approximation with straight lines and a quiet bottom shadow.
+        fill_color = '#2a2d39' if not self._enabled else ('#35394a' if not self._hover else '#41475a')
+        outline_color = '#474b59' if not self._enabled else ('#4ee396' if self._active else '#565c70')
+        text_color = '#7c8190' if not self._enabled else FG
         self.create_polygon(5,2,w-5,2,w-2,5,w-2,h-5,w-5,h-2,5,h-2,2,h-5,2,5,
-                            fill='#35394a' if not self._hover else '#41475a',
-                            outline='#4ee396' if self._active else '#565c70',width=2 if self._active else 1,smooth=False)
-        self.create_line(6,h-3,w-6,h-3,fill='#1d5440' if self._active else '#232633',width=1)
+                            fill=fill_color,
+                            outline=outline_color,width=2 if self._active and self._enabled else 1,smooth=False)
+        self.create_line(6,h-3,w-6,h-3,fill='#22252f' if not self._enabled else ('#1d5440' if self._active else '#232633'),width=1)
         # Draw arrows geometrically rather than as font glyphs. Their optical
         # centering must not depend on Segoe UI's asymmetric glyph bearings.
         if self._text in ('◀', '▶', '❮', '❯'):
@@ -549,7 +556,7 @@ class RoundedButton(tk.Canvas):
             else:
                 vertices = (cx + half_w, cy, cx - half_w, cy - half_h,
                             cx - half_w, cy + half_h)
-            self.create_polygon(*vertices, fill=FG, outline='')
+            self.create_polygon(*vertices, fill=text_color, outline='')
         elif self._text.startswith(('▴  ', '▾  ')):
             # A proper canvas triangle stays readable at Windows DPI 100-150%.
             # Center the triangle and caption as one group, independently of the font glyph.
@@ -568,17 +575,24 @@ class RoundedButton(tk.Canvas):
             else:
                 pts = (tx, cy + 5, tx + triangle_width, cy + 5,
                        tx + triangle_width / 2, cy - 6)
-            self.create_polygon(*pts, fill=FG, outline='')
+            self.create_polygon(*pts, fill=text_color, outline='')
             self.create_text(tx + triangle_width + spacing, cy, text=caption,
-                             anchor='w', fill=FG, font=font)
+                             anchor='w', fill=text_color, font=font)
         else:
             self.create_text(w//2,h//2+(1 if self._pressed else 0),text=self._text,
-                             fill=FG,font=('Segoe UI',self._font_size,
+                             fill=text_color,font=('Segoe UI',self._font_size,
                                            'bold' if self._font_size >= 16 else 'normal'),anchor='center')
 
     def configure(self, cnf=None, **kwargs):
+        # Variable observers may be queued when a dialog closes. Avoid
+        # Tcl calls to an already-destroyed custom canvas.
+        if not self.winfo_exists():
+            return
         if 'active' in kwargs:
             self._active=bool(kwargs.pop('active'))
+        if 'enabled' in kwargs:
+            self._enabled=bool(kwargs.pop('enabled'))
+            super().configure(cursor='hand2' if self._enabled else 'arrow')
         if 'text' in kwargs:
             self._text=kwargs.pop('text')
             kwargs.setdefault('width',self._fixed_width or max(142,len(self._text)*9+52))
@@ -725,7 +739,7 @@ class StyledDropdown(tk.Frame):
         self.canvas.bind('<space>', self.toggle)
         self.canvas.bind('<Down>', self.toggle)
         self.canvas.bind('<Escape>', self._hide)
-        self.variable.trace_add('write', lambda *_: self._draw_input())
+        self._variable_trace_id = self.variable.trace_add('write', lambda *_: self._draw_input())
         self.bind('<Destroy>', self._on_destroy, add='+')
 
     def _draw_input(self):
@@ -757,6 +771,13 @@ class StyledDropdown(tk.Frame):
     def _on_destroy(self, event):
         if event.widget is self:
             self._hide()
+            token = getattr(self, '_variable_trace_id', None)
+            if token:
+                self._variable_trace_id = None
+                try:
+                    self.variable.trace_remove('write', token)
+                except tk.TclError:
+                    pass
 
     def configure(self, cnf=None, **kwargs):
         if 'values' in kwargs:
@@ -1015,23 +1036,38 @@ class RoundedBrand(tk.Canvas):
 
 
 class DarkNumberField(tk.Frame):
-    """Dark numeric field with subtle rounded border and integrated +/- controls."""
-    def __init__(self, parent, variable, minimum=.1, maximum=3.0, increment=.1, decimals=1):
+    """Dark numeric field with subtle rounded border and integrated suffix / +/- controls."""
+    def __init__(self, parent, variable, minimum=.1, maximum=3.0, increment=.1,
+                 decimals=1, suffix='', enabled=True):
         super().__init__(parent, bg=parent.cget('bg'), height=44)
         self.variable = variable
         self.minimum, self.maximum = minimum, maximum
         self.increment, self.decimals = increment, decimals
+        self.suffix = suffix
+        self.enabled = bool(enabled)
         self.pack_propagate(False)
-        canvas = tk.Canvas(self, bg=parent.cget('bg'), highlightthickness=0, bd=0)
+        canvas = tk.Canvas(self, bg=parent.cget('bg'), highlightthickness=0, bd=0,
+                           cursor='hand2')
         canvas.pack(fill='both', expand=True)
         self.canvas = canvas
-        self.entry = tk.Entry(self, textvariable=variable, bg='#101014', fg=FG,
+        self.entry = tk.Entry(self, textvariable=variable,
+                              bg='#101014' if self.enabled else '#161922',
+                              fg=FG if self.enabled else '#8a8f9f',
                               insertbackground=FG, font=('Segoe UI',12),
                               highlightthickness=0, bd=0, relief='flat', justify='left')
         self.entry.bind('<FocusOut>', lambda e: self.normalize())
         self.entry.bind('<Return>', lambda e: self.normalize())
         canvas.bind('<Configure>', lambda e:self._draw())
         canvas.bind('<Button-1>', self._click)
+        self._draw()
+
+    def set_enabled(self, enabled):
+        self.enabled = bool(enabled)
+        self.entry.configure(state='normal' if self.enabled else 'disabled',
+                             disabledbackground='#161922', disabledforeground='#8a8f9f',
+                             bg='#101014' if self.enabled else '#161922',
+                             fg=FG if self.enabled else '#8a8f9f')
+        self.canvas.configure(cursor='hand2' if self.enabled else 'arrow')
         self._draw()
 
     def normalize(self):
@@ -1055,14 +1091,22 @@ class DarkNumberField(tk.Frame):
         w, h = c.winfo_width(), c.winfo_height()
         if w < 4 or h < 4: return
         c.delete('all')
-        StyledDropdown._round_rect(c, 1,1,w-2,h-2,9,'#101014','#55545a')
-        c.create_line(w-90,9,w-90,h-9,fill='#393a44')
-        c.create_line(w-45,9,w-45,h-9,fill='#393a44')
-        c.create_text(w-68,h/2,text='−',fill='#dedde6',font=('Segoe UI',17,'bold'))
-        c.create_text(w-23,h/2,text='+',fill='#dedde6',font=('Segoe UI',17,'bold'))
-        self.entry.place(x=16,y=9,width=max(35,w-119),height=max(25,h-18))
+        border = ACCENT if (self.enabled and self.focus_get() == self.entry) else ('#55545a' if self.enabled else '#454958')
+        StyledDropdown._round_rect(c, 1,1,w-2,h-2,9,'#101014' if self.enabled else '#161922', border)
+        suffix_w = 26 if self.suffix else 0
+        c.create_line(w-90,9,w-90,h-9,fill='#393a44' if self.enabled else '#30333d')
+        c.create_line(w-45,9,w-45,h-9,fill='#393a44' if self.enabled else '#30333d')
+        c.create_text(w-68,h/2,text='−',fill='#dedde6' if self.enabled else '#7b8090',font=('Segoe UI',17,'bold'))
+        c.create_text(w-23,h/2,text='+',fill='#dedde6' if self.enabled else '#7b8090',font=('Segoe UI',17,'bold'))
+        if self.suffix:
+            c.create_line(w-90-suffix_w,9,w-90-suffix_w,h-9,fill='#393a44' if self.enabled else '#30333d')
+            c.create_text(w-90-suffix_w/2, h/2, text=self.suffix,
+                          fill=MUTED if self.enabled else '#7b8090', font=('Segoe UI',10,'bold'))
+        self.entry.place(x=16,y=9,width=max(35,w-119-suffix_w),height=max(25,h-18))
 
     def _click(self, event):
+        if not self.enabled:
+            return
         w=self.canvas.winfo_width()
         if event.x > w-90:
             self._adjust(1 if event.x > w-45 else -1)
@@ -1416,23 +1460,19 @@ class App:
         self.fade_controls = tk.Frame(header, bg=BG, height=40)
         self.fade_controls.pack(side='right', padx=(4, 5), pady=3)
         self.fade_controls.pack_propagate(False)
-        self.fade_controls.configure(width=350)
-        self.fade_switch = tk.Canvas(self.fade_controls, height=40, width=159, bg=BG,
+        self.fade_controls.configure(width=402)
+        self.fade_switch = tk.Canvas(self.fade_controls, height=40, width=210, bg=BG,
                                      highlightthickness=0, bd=0, cursor='hand2')
         self.fade_switch.pack(side='left', pady=0)
         self.fade_switch.bind('<Button-1>', self._toggle_transition)
         self.fade_duration_box = tk.Frame(self.fade_controls, bg=BG, width=186, height=40)
-        self.fade_duration_box.pack(side='left', padx=(3,0))
+        self.fade_duration_box.pack(side='left', padx=(6,0))
         self.fade_duration_box.pack_propagate(False)
         self.fade_duration_control = DarkNumberField(
             self.fade_duration_box, self.transition_duration,
-            minimum=0.1, maximum=3.0, increment=0.1, decimals=1)
-        self.fade_duration_control.place(x=0, y=0, width=163, height=40)
-        self.fade_duration_unit = tk.Label(
-            self.fade_duration_box,
-            text='с' if self.language.get() == 'RU' else 's',
-            bg=BG, fg=MUTED, font=('Segoe UI', 10))
-        self.fade_duration_unit.place(x=167, y=10)
+            minimum=0.1, maximum=3.0, increment=0.1, decimals=1,
+            suffix='с' if self.language.get() == 'RU' else 's')
+        self.fade_duration_control.place(x=0, y=0, width=186, height=40)
         self.fade_duration_control.entry.bind(
             '<FocusOut>', self._validate_fade_duration, add='+')
         self.fade_duration_control.entry.bind(
@@ -2361,8 +2401,9 @@ class App:
             text=self.tr('hide_thumbs') if self.show_thumbnails.get() else self.tr('show_thumbs'))
         self._draw_fade_switch()
         self._sync_background_controls()
-        if hasattr(self, 'fade_duration_unit'):
-            self.fade_duration_unit.configure(text='s' if self.language.get() == 'ENG' else 'с')
+        if hasattr(self, 'fade_duration_control'):
+            self.fade_duration_control.suffix = 's' if self.language.get() == 'ENG' else 'с'
+            self.fade_duration_control._draw()
         self.update_ndi_summary()
         self.update_presenter_frame()
         self.update_clock_labels()
@@ -2403,7 +2444,7 @@ class App:
                  font=('Segoe UI', 20, 'bold')).pack(side='left')
         tk.Label(brand, text=' / NDI', bg=BG, fg=FG,
                  font=('Segoe UI', 20, 'bold')).pack(side='left')
-        tk.Label(header, text='v0.6.9', bg=BG, fg=ACCENT,
+        tk.Label(header, text='v0.6.11', bg=BG, fg=ACCENT,
                  font=('Segoe UI', 12, 'bold')).pack(side='right')
 
         tk.Frame(canvas, bg='#545968', height=1).pack(
@@ -2560,8 +2601,8 @@ class App:
         dialog.title(tr('Настройки PDF Presenter / NDI', 'PDF Presenter / NDI Settings'))
         dialog.configure(bg=PANEL)
         dialog.transient(self.root)
-        self.center_dialog(dialog, 1060, 720)
-        dialog.minsize(1010, 680)
+        self.center_dialog(dialog, 1090, 720)
+        dialog.minsize(1040, 680)
         # Non-modal: the main window stays interactive while settings are open.
         # A presentation clicker works even when this dialog has keyboard focus.
         previous_settings = getattr(self, '_settings_dialog', None)
@@ -2649,14 +2690,28 @@ class App:
                 pass
 
         def queue_live_preview(*_):
+            if not dialog.winfo_exists() or live_preview['committed']:
+                return
             if live_preview['job'] is not None:
                 dialog.after_cancel(live_preview['job'])
             live_preview['job'] = dialog.after(85, run_live_preview)
 
+        live_color_traces = []
         for color_key in color_keys:
-            v[color_key].trace_add('write', queue_live_preview)
+            token = v[color_key].trace_add('write', queue_live_preview)
+            live_color_traces.append((v[color_key], token))
+
+        def clear_color_traces():
+            while live_color_traces:
+                variable, token = live_color_traces.pop()
+                try:
+                    variable.trace_remove('write', token)
+                except tk.TclError:
+                    pass
 
         def cancel_settings():
+            clear_page_traces()
+            clear_color_traces()
             if live_preview['job'] is not None:
                 dialog.after_cancel(live_preview['job'])
                 live_preview['job'] = None
@@ -2670,6 +2725,24 @@ class App:
         dialog.protocol('WM_DELETE_WINDOW', cancel_settings)
         dialog.bind('<Escape>', lambda _event: cancel_settings())
 
+        # Tk variable traces outlive widgets: a trace attached to a settings
+        # variable remains registered even after its tab content is destroyed.
+        # Unregister page observers before rebuilding a tab (or closing the
+        # dialog) so callbacks can never configure dead Tk widgets.
+        page_traces = []
+        def page_trace(variable, callback):
+            token = variable.trace_add('write', callback)
+            page_traces.append((variable, token))
+            return token
+
+        def clear_page_traces():
+            while page_traces:
+                variable, token = page_traces.pop()
+                try:
+                    variable.trace_remove('write', token)
+                except tk.TclError:
+                    pass
+
         dialog._staged_settings = v  # dialog-scoped settings for diagnostics / GUI tests
         pages = [
             ('presentation', tr('Презентация','Presentation')),
@@ -2680,11 +2753,11 @@ class App:
         ]
         workspace=tk.Frame(dialog,bg=PANEL)
         workspace.pack(fill='both',expand=True)
-        sidebar=tk.Frame(workspace,bg='#171920',width=282)
+        sidebar=tk.Frame(workspace,bg='#171920',width=320)
         sidebar.pack(side='left',fill='y')
         sidebar.pack_propagate(False)
         tk.Label(sidebar,text='PDF PRESENTER / NDI',bg='#171920',fg=ACCENT,
-                 font=('Segoe UI',11,'bold')).pack(anchor='w',padx=17,pady=(25,22))
+                 font=('Segoe UI',10,'bold')).pack(anchor='w',padx=17,pady=(25,22))
         right=tk.Frame(workspace,bg=PANEL)
         right.pack(side='left',fill='both',expand=True)
         head=tk.Frame(right,bg=PANEL)
@@ -2727,6 +2800,18 @@ class App:
             return tk.Label(parent,text=text,bg=PANEL,fg=MUTED if muted else FG,
                             font=('Segoe UI',10 if muted else 11),justify='left',
                             anchor='w',wraplength=wrap)
+        def _enabled_value(source):
+            if source is None:
+                return True
+            if callable(source):
+                return bool(source())
+            try:
+                return bool(source.get())
+            except Exception:
+                return bool(source)
+        def _set_label_enabled(widget, enabled, muted=False):
+            if widget.winfo_exists():
+                widget.configure(fg=(MUTED if muted else FG) if enabled else '#777c8b')
         def form_row(parent,caption):
             row=tk.Frame(parent,bg=PANEL)
             row.pack(fill='x',pady=5)
@@ -2739,7 +2824,7 @@ class App:
                             highlightbackground='#55545a',highlightcolor=ACCENT,width=width)
             widget.pack(side='left',fill='x',expand=True,ipady=10)
             return widget
-        def checkbox(parent,caption,var):
+        def checkbox(parent,caption,var,enabled_var=None):
             row=tk.Frame(parent,bg=PANEL)
             row.pack(anchor='w',fill='x',pady=3)
             canvas=tk.Canvas(row,width=26,height=26,bg=PANEL,
@@ -2749,14 +2834,33 @@ class App:
             text.configure(cursor='hand2')
             text.pack(side='left')
             def paint(*_):
+                enabled = _enabled_value(enabled_var)
                 if canvas.winfo_exists():
                     canvas.delete('all')
-                    paint_antialiased_checkbox(canvas,2,2,bool(var.get()),PANEL)
-            def toggle(event=None):var.set(not var.get())
+                    if enabled:
+                        paint_antialiased_checkbox(canvas,2,2,bool(var.get()),PANEL)
+                    else:
+                        fill = '#262933' if bool(var.get()) else '#14161c'
+                        border = '#5b5f70' if bool(var.get()) else '#434855'
+                        canvas.create_round_rect = None
+                        StyledDropdown._round_rect(canvas, 2, 2, 24, 24, 5, fill, border)
+                        if bool(var.get()):
+                            canvas.create_line(8,14,11,17,18,10, fill='#8e93a4', width=2.5,
+                                               capstyle='round', joinstyle='round')
+                _set_label_enabled(text, enabled)
+                canvas.configure(cursor='hand2' if enabled else 'arrow')
+                text.configure(cursor='hand2' if enabled else 'arrow')
+            def toggle(event=None):
+                if not _enabled_value(enabled_var):
+                    return
+                var.set(not var.get())
             canvas.bind('<Button-1>',toggle)
             text.bind('<Button-1>',toggle)
-            var.trace_add('write',paint)
+            page_trace(var, paint)
+            if hasattr(enabled_var, 'trace_add'):
+                page_trace(enabled_var, paint)
             paint()
+            row._refresh_enabled = paint
             return row
         def dropdown(parent,variable,choices,width=335):
             w=StyledDropdown(parent,values=choices,textvariable=variable,
@@ -2770,12 +2874,13 @@ class App:
                        highlightcolor=ACCENT,relief='flat')
             w.pack(side='left',ipady=8,padx=(0,16))
             return w
-        def slider(parent,caption,var,minimum,maximum,step,fmt):
+        def slider(parent,caption,var,minimum,maximum,step,fmt,enabled_var=None):
             container=tk.Frame(parent,bg=PANEL)
             container.pack(fill='x',pady=(5,2))
             line=tk.Frame(container,bg=PANEL)
             line.pack(fill='x')
-            label(line,caption).pack(side='left')
+            cap=label(line,caption)
+            cap.pack(side='left')
             value=tk.Label(line,bg=PANEL,fg=FG,font=('Segoe UI',11,'bold'),width=7,anchor='e')
             value.pack(side='right')
             track=tk.Canvas(container,bg=PANEL,height=28,width=240,highlightthickness=0,
@@ -2783,6 +2888,7 @@ class App:
             track.pack(fill='x',pady=(2,0))
             def draw(*_):
                 if not track.winfo_exists():return
+                enabled = _enabled_value(enabled_var)
                 width=max(100,track.winfo_width())
                 x0,x1=10,width-10
                 try:val=float(var.get())
@@ -2791,11 +2897,15 @@ class App:
                 percent=(val-minimum)/(maximum-minimum)
                 pos=x0+(x1-x0)*percent
                 track.delete('all')
-                track.create_line(x0,14,x1,14,fill='#3d414c',width=7,capstyle='round')
-                track.create_line(x0,14,pos,14,fill=ACCENT,width=7,capstyle='round')
-                track.create_oval(pos-9,5,pos+9,23,fill='#ece8f8',outline=ACCENT,width=2)
-                value.configure(text=fmt(val))
+                track.create_line(x0,14,x1,14,fill='#333743' if enabled else '#2b2f3a',width=7,capstyle='round')
+                track.create_line(x0,14,pos,14,fill=ACCENT if enabled else '#666b7a',width=7,capstyle='round')
+                track.create_oval(pos-9,5,pos+9,23,fill='#ece8f8' if enabled else '#979ba8',outline=ACCENT if enabled else '#666b7a',width=2)
+                value.configure(text=fmt(val), fg=FG if enabled else '#7c8190')
+                _set_label_enabled(cap, enabled)
+                track.configure(cursor='hand2' if enabled else 'arrow')
             def set_from_event(event):
+                if not _enabled_value(enabled_var):
+                    return
                 width=max(100,track.winfo_width())
                 fraction=max(0,min(1,(event.x-10)/(width-20)))
                 result=minimum+(maximum-minimum)*fraction
@@ -2803,10 +2913,13 @@ class App:
             track.bind('<Configure>',draw)
             track.bind('<Button-1>',set_from_event)
             track.bind('<B1-Motion>',set_from_event)
-            var.trace_add('write',draw)
+            page_trace(var, draw)
+            if hasattr(enabled_var, 'trace_add'):
+                page_trace(enabled_var, draw)
             draw()
-            return track
-        def radio(parent,caption,variable,choice):
+            container._refresh_enabled = draw
+            return container
+        def radio(parent,caption,variable,choice,enabled_var=None):
             row=tk.Frame(parent,bg=PANEL)
             row.pack(fill='x',pady=(8,4))
             c=tk.Canvas(row,bg=PANEL,width=27,height=25,
@@ -2816,19 +2929,52 @@ class App:
             t.pack(side='left')
             def paint(*_):
                 if not c.winfo_exists():return
+                enabled = _enabled_value(enabled_var)
                 c.delete('all')
                 chosen=variable.get()==choice
-                c.create_oval(4,3,22,21,outline=ACCENT if chosen else '#777b89',
-                              width=2,fill=ACCENT if chosen else PANEL)
-                if chosen:c.create_oval(10,9,16,15,fill='#171920',outline='')
-            def select(event=None):variable.set(choice)
+                outline=(ACCENT if chosen else '#777b89') if enabled else '#686d7b'
+                fill=(ACCENT if chosen else PANEL) if enabled else '#2a2d38'
+                c.create_oval(4,3,22,21,outline=outline,
+                              width=2,fill=fill)
+                if chosen:c.create_oval(10,9,16,15,fill='#171920' if enabled else '#6d7180',outline='')
+                _set_label_enabled(t, enabled)
+                c.configure(cursor='hand2' if enabled else 'arrow')
+                t.configure(cursor='hand2' if enabled else 'arrow')
+            def select(event=None):
+                if not _enabled_value(enabled_var):
+                    return
+                variable.set(choice)
             c.bind('<Button-1>',select)
             t.bind('<Button-1>',select)
-            variable.trace_add('write',paint)
+            page_trace(variable, paint)
+            if hasattr(enabled_var, 'trace_add'):
+                page_trace(enabled_var, paint)
             paint()
+            row._refresh_enabled = paint
             return row
+        def describe_clicker(path):
+            if not path:
+                return tr('Кликер не выбран', 'No clicker selected')
+            compact = path.split('#')[1] if '#' in path else path
+            compact = compact.replace('{', '').replace('}', '')
+            vid = re.search(r'VID_([0-9A-F]{4})', compact, re.I)
+            pid = re.search(r'PID_([0-9A-F]{4})', compact, re.I)
+            mi = re.search(r'MI_([0-9A-F]{2})', compact, re.I)
+            top = tr('USB HID-кликер', 'USB HID clicker')
+            if vid and pid:
+                top += f" • VID {vid.group(1).upper()} / PID {pid.group(1).upper()}"
+            elif compact:
+                top = tr('Устройство ввода', 'Input device')
+            id_line = compact
+            if mi:
+                id_line = f"VID_{vid.group(1).upper()}&PID_{pid.group(1).upper()}&MI_{mi.group(1).upper()}" if vid and pid else compact
+            return f"{top}\n(ID: {id_line})"
 
         def show(key):
+            # Disconnect observers belonging to the former page before its
+            # controls are destroyed. Otherwise switching tabs and toggling a
+            # staged variable produces TclError: invalid command name.
+            clear_page_traces()
             state['active']=key
             self._settings_last_section=key
             for child in area.winfo_children():child.destroy()
@@ -2842,11 +2988,10 @@ class App:
                 row=form_row(box,tr('Длительность (сек)','Duration (sec)'))
                 spin = DarkNumberField(row, v['duration'],
                                        minimum=0.1, maximum=3.0,
-                                       increment=0.1, decimals=1)
+                                       increment=0.1, decimals=1,
+                                       suffix=tr('с', 's'))
                 spin.pack(side='left', padx=(0, 6))
                 spin.configure(width=185, height=42)
-                tk.Label(row, text=tr('с', 's'), bg=PANEL, fg=MUTED,
-                         font=FONT).pack(side='left')
                 label(box,tr('Включение и отключение — на главном экране, рядом с таймером.',
                              'Toggle smooth transitions in the main toolbar, next to Timer.'),True).pack(anchor='w',pady=(6,0))
                 bg_box = group(area, tr('Фоновое управление слайдами',
@@ -2854,26 +2999,27 @@ class App:
                 checkbox(bg_box, tr('Разрешить управление без активного окна',
                                     'Allow navigation while the app is in background'),
                          v['background_enabled'])
-                radio(bg_box, tr('Выбранный кликер (Raw Input)',
+                bg_clicker_radio = radio(bg_box, tr('Выбранный кликер (Raw Input)',
                                  'Selected clicker (Raw Input)'),
-                      v['background_mode'], 'clicker')
-                radio(bg_box, tr('Глобальные клавиши Ctrl+Alt+PageUp/PageDown',
+                      v['background_mode'], 'clicker', enabled_var=v['background_enabled'])
+                bg_hotkeys_radio = radio(bg_box, tr('Глобальные клавиши Ctrl+Alt+PageUp/PageDown',
                                  'Global Ctrl+Alt+PageUp/PageDown shortcuts'),
-                      v['background_mode'], 'hotkeys')
+                      v['background_mode'], 'hotkeys', enabled_var=v['background_enabled'])
                 device_title = label(bg_box, tr('Кликер не выбран', 'No clicker selected'),
-                                     muted=True, wrap=480)
+                                     muted=True, wrap=520)
                 device_title.pack(anchor='w', pady=(7, 4))
                 def update_device_title(*_):
+                    enabled = bool(v['background_enabled'].get())
                     path = v['background_device'].get()
-                    suffix = path.split('#')[1] if '#' in path else path[-62:]
-                    device_title.configure(text=(tr('Выбран: ', 'Selected: ') + suffix)
-                                           if path else tr('Кликер не выбран',
-                                                           'No clicker selected'))
-                v['background_device'].trace_add('write', update_device_title)
-                update_device_title()
+                    text_value = describe_clicker(path)
+                    device_title.configure(text=text_value,
+                                           fg=MUTED if enabled else '#777c8b')
+                page_trace(v['background_device'], update_device_title)
                 controls = tk.Frame(bg_box, bg=PANEL)
                 controls.pack(anchor='w', pady=(4, 0))
                 def detect_clicker():
+                    if not v['background_enabled'].get():
+                        return
                     if os.name != 'nt':
                         messagebox.showinfo('PDF Presenter NDI',
                                             'Raw Input works on Windows only.', parent=dialog)
@@ -2886,21 +3032,39 @@ class App:
                             v['background_device'].set(path)
                             v['background_mode'].set('clicker')
                     self._background_learn_callback = found
-                RoundedButton(controls, text=tr('Определить кликер', 'Detect clicker'),
+                detect_btn = RoundedButton(controls, text=tr('Определить кликер', 'Detect clicker'),
                               command=detect_clicker, button_width=158,
-                              button_height=34).pack(side='left', padx=(0, 8))
+                              button_height=34)
+                detect_btn.pack(side='left', padx=(0, 8))
                 def clear_clicker():
+                    if not v['background_enabled'].get():
+                        return
                     v['background_device'].set('')
                     self._background_controls.learn = False
                     self._background_learn_callback = None
-                RoundedButton(controls, text=tr('Сброс', 'Clear'),
+                clear_btn = RoundedButton(controls, text=tr('Сброс', 'Clear'),
                               command=clear_clicker, button_width=85,
-                              button_height=34).pack(side='left')
-                label(bg_box, tr('Фоновое управление с кликера не перехватывает клавиши '
+                              button_height=34)
+                clear_btn.pack(side='left')
+                bg_note = label(bg_box, tr('Фоновое управление с кликера не перехватывает клавиши '
                                  'у других программ. Кликер должен определяться как клавиатура.',
                                  'Raw Input does not block keys in other applications. '
                                  'The clicker must be recognized as a keyboard.'),
-                      muted=True, wrap=560).pack(anchor='w', pady=(7, 0))
+                      muted=True, wrap=560)
+                bg_note.pack(anchor='w', pady=(7, 0))
+                def refresh_bg_section(*_):
+                    enabled = bool(v['background_enabled'].get())
+                    detect_btn.configure(enabled=enabled)
+                    clear_btn.configure(enabled=enabled)
+                    _set_label_enabled(bg_note, enabled, muted=True)
+                    update_device_title()
+                    if hasattr(bg_clicker_radio, '_refresh_enabled'):
+                        bg_clicker_radio._refresh_enabled()
+                    if hasattr(bg_hotkeys_radio, '_refresh_enabled'):
+                        bg_hotkeys_radio._refresh_enabled()
+                page_trace(v['background_enabled'], refresh_bg_section)
+                update_device_title()
+                refresh_bg_section()
             elif key=='monitor':
                 box=group(area,tr('Вывод презентации','Presentation output'))
                 row=form_row(box,tr('Выбранный монитор','Selected monitor'))
@@ -2955,7 +3119,7 @@ class App:
                 def update_fps(*_):
                     if fps_dropdown.winfo_exists():
                         fps_dropdown.set_enabled(v['mode'].get()=='constant')
-                v['mode'].trace_add('write',update_fps)
+                page_trace(v['mode'], update_fps)
                 update_fps()
                 box=group(area,tr('Оптимизация','Optimization'))
                 checkbox(box,tr('Кэшировать подготовленные кадры PDF','Cache prepared PDF frames'),v['cache'])
@@ -2975,33 +3139,41 @@ class App:
                 rightcol.grid(row=0,column=1,sticky='nwe',padx=(9,0))
                 box=group(left,tr('Цветокоррекция','Color correction'),pady=(0,7))
                 checkbox(box,tr('Включить цветокоррекцию','Enable color correction'),v['color_enabled'])
-                label(box,tr('Изменения видны в эфире сразу. Отмена вернёт прежние значения.',
+                color_note = label(box,tr('Изменения видны в эфире сразу. Отмена вернёт прежние значения.',
                              'Live output preview; Cancel restores previous values.'),
-                      True,wrap=310).pack(anchor='w',pady=(4,0))
+                      True,wrap=310)
+                color_note.pack(anchor='w',pady=(4,0))
                 box=group(left,tr('Область применения','Apply to outputs'),pady=(0,7))
-                checkbox(box,tr('Физический монитор','Physical monitor'),v['color_monitor'])
-                checkbox(box,tr('Основной поток NDI','Primary NDI stream'),v['color_ndi'])
-                checkbox(box,tr('Режим докладчика (NDI)','Presenter stream (NDI)'),v['color_presenter'])
+                color_monitor_row = checkbox(box,tr('Физический монитор','Physical monitor'),v['color_monitor'], enabled_var=v['color_enabled'])
+                color_ndi_row = checkbox(box,tr('Основной поток NDI','Primary NDI stream'),v['color_ndi'], enabled_var=v['color_enabled'])
+                color_presenter_row = checkbox(box,tr('Режим докладчика (NDI)','Presenter stream (NDI)'),v['color_presenter'], enabled_var=v['color_enabled'])
                 box=group(left,tr('Уровни','Levels'),pady=(0,5))
-                slider(box,tr('Гамма','Gamma'),v['gamma'],.5,2.,.05,lambda n:f'{n:.2f}')
-                slider(box,tr('Уровень чёрного','Black level'),v['black'],0,64,1,lambda n:str(int(n)))
-                slider(box,tr('Уровень белого','White level'),v['white'],192,255,1,lambda n:str(int(n)))
+                gamma_slider = slider(box,tr('Гамма','Gamma'),v['gamma'],.5,2.,.05,lambda n:f'{n:.2f}', enabled_var=v['color_enabled'])
+                black_slider = slider(box,tr('Уровень чёрного','Black level'),v['black'],0,64,1,lambda n:str(int(n)), enabled_var=v['color_enabled'])
+                white_slider = slider(box,tr('Уровень белого','White level'),v['white'],192,255,1,lambda n:str(int(n)), enabled_var=v['color_enabled'])
                 box=group(rightcol,tr('Отклик яркости','Brightness response'),pady=(0,9))
-                label(box,tr('Пунктир — исходная\nФиолетовая — скорректированная',
-                             'Dashed — original\nViolet — corrected'),True,wrap=285).pack(anchor='w',pady=(0,8))
+                graph_title = label(box,tr('Пунктир — исходная\nФиолетовая — скорректированная',
+                             'Dashed — original\nViolet — corrected'),True,wrap=285)
+                graph_title.pack(anchor='w',pady=(0,8))
                 graph=tk.Canvas(box,bg='#15171e',height=166,width=245,highlightthickness=1,
                                 highlightbackground='#454856')
                 graph.pack(fill='x')
                 def curve(*_):
                     if not graph.winfo_exists():return
+                    enabled = bool(v['color_enabled'].get())
                     graph.delete('all')
+                    graph.configure(bg='#15171e' if enabled else '#191c23',
+                                    highlightbackground='#454856' if enabled else '#363948')
                     gw=max(180,graph.winfo_width())
                     gh=max(110,graph.winfo_height())
                     x0,x1,y0,y1=14,gw-14,gh-14,14
+                    grid_color = '#303440' if enabled else '#272b35'
+                    base_color = '#7e818e' if enabled else '#5d6270'
+                    curve_color = ACCENT if enabled else '#717688'
                     for j in range(5):
                         y=y0-(y0-y1)*j/4
-                        graph.create_line(x0,y,x1,y,fill='#303440')
-                    graph.create_line(x0,y0,x1,y1,fill='#7e818e',dash=(5,4))
+                        graph.create_line(x0,y,x1,y,fill=grid_color)
+                    graph.create_line(x0,y0,x1,y1,fill=base_color,dash=(5,4))
                     gamma=max(.5,float(v['gamma'].get()))
                     black=int(v['black'].get())
                     white=max(black+1,int(v['white'].get()))
@@ -3011,17 +3183,38 @@ class App:
                         mapped=max(0.,min(1.,(255*xx-black)/(white-black)))
                         yy=mapped**(1/gamma)
                         pts.extend([x0+(x1-x0)*xx,y0-(y0-y1)*yy])
-                    graph.create_line(*pts,fill=ACCENT,width=2,joinstyle='round')
+                    graph.create_line(*pts,fill=curve_color,width=3,smooth=True,splinesteps=48,joinstyle='round')
+                    _set_label_enabled(graph_title, enabled, muted=True)
                 graph.bind('<Configure>',curve)
                 for key2 in ('gamma','black','white'):
-                    v[key2].trace_add('write',curve)
+                    page_trace(v[key2], curve)
+                page_trace(v['color_enabled'], curve)
                 curve()
-                label(box,tr('Альфа-канал сохраняется. Исходный PDF не изменяется.',
-                             'Alpha is preserved; source PDF is unchanged.'),True,wrap=280).pack(anchor='w',pady=(9,2))
+                color_apply_note = label(box,tr('Альфа-канал сохраняется. Исходный PDF не изменяется.',
+                             'Alpha is preserved; source PDF is unchanged.'),True,wrap=280)
+                color_apply_note.pack(anchor='w',pady=(9,2))
+                def refresh_color_section(*_):
+                    enabled = bool(v['color_enabled'].get())
+                    _set_label_enabled(color_note, enabled, muted=True)
+                    _set_label_enabled(color_apply_note, enabled, muted=True)
+                    for item in (color_monitor_row, color_ndi_row, color_presenter_row,
+                                 gamma_slider, black_slider, white_slider):
+                        if hasattr(item, '_refresh_enabled'):
+                            item._refresh_enabled()
+                    curve()
+                page_trace(v['color_enabled'], refresh_color_section)
+                refresh_color_section()
                 def reset_colors():
+                    if not v['color_enabled'].get():
+                        return
                     v['gamma'].set(1.0);v['black'].set(0);v['white'].set(255)
-                RoundedButton(box,text=tr('Сбросить уровни','Reset levels'),
-                              command=reset_colors,button_width=146,button_height=35).pack(anchor='w',pady=(12,0))
+                reset_btn = RoundedButton(box,text=tr('Сбросить уровни','Reset levels'),
+                              command=reset_colors,button_width=146,button_height=35)
+                reset_btn.pack(anchor='w',pady=(12,0))
+                reset_btn.configure(enabled=bool(v['color_enabled'].get()))
+                def _refresh_reset_btn(*_):
+                    reset_btn.configure(enabled=bool(v['color_enabled'].get()))
+                page_trace(v['color_enabled'], _refresh_reset_btn)
         # Adwaita's actual SVG icons are embedded as pre-rasterized high-quality
         # PNGs: Tkinter does not natively render SVG. Keep PhotoImage refs alive.
         dialog.section_icons = {}
@@ -3100,6 +3293,8 @@ class App:
                     tr('Новый FPS вступит в силу после перезапуска NDI.',
                        'New FPS takes effect after restarting NDI.'),parent=dialog)
             live_preview['committed'] = True
+            clear_page_traces()
+            clear_color_traces()
             self._settings_dialog = None
             self._background_controls.learn = False
             self._background_learn_callback = None

@@ -1,10 +1,10 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-title PDF Presenter NDI - Build v0.6.9
+title PDF Presenter NDI - Build v0.6.11
 
 echo =============================================================
-echo PDF Presenter NDI v0.6.9 - WINDOWS ONE-DIR BUILD
+echo PDF Presenter NDI v0.6.11 - WINDOWS ONE-DIR BUILD
 echo =============================================================
 echo.
 echo [1/4] Installing and checking dependencies...

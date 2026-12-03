@@ -400,3 +400,19 @@ Six settings sidebar sections and main settings toolbar button use Adwaita icons
 - Settings sidebar widened to 282 px; settings dialog widened to 1060 px so Russian menu labels are not truncated.
 - FPS dropdown is adjacent to the constant-framerate option, disabled in adaptive mode and enabled only when constant mode is selected.
 - Default adaptive mode continues to use automatic frame scheduling.
+
+
+### v0.6.11 — исправление ошибок обратных вызовов Tkinter
+
+- Устранены повторяющиеся `TclError: invalid command name` после переключения вкладок настроек.
+- Обработчики изменения значений вкладки отключаются перед уничтожением её элементов.
+- При закрытии настроек удаляются обработчики вкладки и предпросмотра цветокоррекции.
+- Переключение «Включить цветокоррекцию» и «Фоновое управление» больше не обращается к закрытым кнопкам или canvas.
+- Функциональность приложения, настройки и сохранение параметров не изменены.
+
+Проверено в тестовом графическом окружении (Linux/Xvfb): повторное открытие и закрытие настроек, переключение вкладок, изменение настроек цветокоррекции и кликера. Реальная работа NDI и Windows EXE требует проверки на Windows.
+
+### v0.6.11 — Tkinter callback lifecycle fix
+- Исправлено накопление обработчиков Tkinter при смене вкладок.
+- При закрытии настроек и смене разделов подписки отписываются до уничтожения виджетов.
+- Исправлены ошибки `invalid command name` при включении/выключении цветокоррекции и фонового управления.
